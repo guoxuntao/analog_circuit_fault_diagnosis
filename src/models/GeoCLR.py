@@ -1,0 +1,450 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import pytorch_lightning as pl
+import torchmetrics
+import matplotlib.pyplot as plt
+import seaborn as sns
+import numpy as np
+import pywt
+import os
+from math import sqrt
+from pytorch_lightning.loggers import TensorBoardLogger
+from pytorch_lightning.callbacks import LearningRateMonitor, ModelCheckpoint
+from sklearn.manifold import TSNE
+
+# ==========================================
+# Part 1: 基础组件 (保持不变)
+# ==========================================
+
+class DataEmbedding_inverted(nn.Module):
+    def __init__(self, c_in, d_model, embed_type='fixed', freq='h', dropout=0.1):
+        super(DataEmbedding_inverted, self).__init__()
+        self.value_embedding = nn.Linear(c_in, d_model)
+        self.dropout = nn.Dropout(p=dropout)
+
+    def forward(self, x, x_mark):
+        x = x.permute(0, 2, 1)
+        if x_mark is None:
+            x = self.value_embedding(x)
+        else:
+            x = self.value_embedding(torch.cat([x, x_mark.permute(0, 2, 1)], 1)) 
+        return self.dropout(x)
+
+class WaveletEmbedding(nn.Module):
+    def __init__(self, d_channel=16, swt=True, requires_grad=False, wv='db2', m=2,
+                 kernel_size=None):
+        super().__init__()
+
+        self.swt = swt
+        self.d_channel = d_channel
+        self.m = m  # Number of decomposition levels of detailed coefficients
+        
+        if kernel_size is None:
+            self.wavelet = pywt.Wavelet(wv)
+            if self.swt:
+                h0 = torch.tensor(self.wavelet.dec_lo[::-1], dtype=torch.float32)
+                h1 = torch.tensor(self.wavelet.dec_hi[::-1], dtype=torch.float32)
+            else:
+                h0 = torch.tensor(self.wavelet.rec_lo[::-1], dtype=torch.float32)
+                h1 = torch.tensor(self.wavelet.rec_hi[::-1], dtype=torch.float32)
+            self.h0 = nn.Parameter(torch.tile(h0[None, None, :], [self.d_channel, 1, 1]), requires_grad=requires_grad)
+            self.h1 = nn.Parameter(torch.tile(h1[None, None, :], [self.d_channel, 1, 1]), requires_grad=requires_grad)
+            self.kernel_size = self.h0.shape[-1]
+        else:
+            self.kernel_size = kernel_size
+            self.h0 = nn.Parameter(torch.Tensor(self.d_channel, 1, self.kernel_size), requires_grad=requires_grad)
+            self.h1 = nn.Parameter(torch.Tensor(self.d_channel, 1, self.kernel_size), requires_grad=requires_grad)
+            nn.init.xavier_uniform_(self.h0)
+            nn.init.xavier_uniform_(self.h1)
+        
+            with torch.no_grad():
+                self.h0.data = self.h0.data / torch.norm(self.h0.data, dim=-1, keepdim=True)
+                self.h1.data = self.h1.data / torch.norm(self.h1.data, dim=-1, keepdim=True)
+
+
+    def forward(self, x):
+        if self.swt:
+            coeffs = self.swt_decomposition(x, self.h0, self.h1, self.m, self.kernel_size)
+        else:
+            coeffs = self.swt_reconstruction(x, self.h0, self.h1, self.m, self.kernel_size)
+        return coeffs
+
+    def upsample_filter_torch(self, h, factor):
+        """
+        Upsample a 1D filter h by inserting (factor - 1) zeros between coefficients.
+        h is a 3D tensor of shape [C_out, C_in, kernel_size].
+        Returns a tensor of shape [C_out, C_in, (kernel_size-1)*factor + 1].
+        """
+        C_out, C_in, kernel_size = h.shape
+        up_kernel_size = (kernel_size - 1) * factor + 1
+        h_upsampled = torch.zeros(C_out, C_in, up_kernel_size, device=h.device, dtype=h.dtype)
+        h_upsampled[..., ::factor] = h
+        return h_upsampled
+
+    def fft_convolve_1d(self, x, filt):
+        """
+        Compute circular convolution of x with filt using FFT.
+        
+        Parameters:
+        x: Tensor of shape [B, C, L] (input signal)
+        filt: Tensor of shape [C, 1, L_f] (filter)
+                Assumes that each channel in x is convolved with its corresponding filter.
+        
+        The convolution is performed circularly (with periodic extension), and the output length is L.
+        
+        Returns:
+        y: Tensor of shape [B, C, L]
+        """
+        B, C, L = x.shape
+        L_f = filt.shape[-1]
+        fft_length = L  # We use L as the FFT length for circular convolution.
+
+        # Compute the FFT of the input signal x along the last dimension.
+        X_fft = torch.fft.rfft(x, n=fft_length)  # Shape: [B, C, fft_length//2 + 1]
+
+        # Compute the FFT of the filter. filt has shape [C, 1, L_f],
+        # so after FFT it has shape [C, 1, fft_length//2 + 1].
+        F_fft = torch.fft.rfft(filt, n=fft_length)  # Shape: [C, 1, fft_length//2 + 1]
+
+        # Since we assume the filter is applied independently per channel,
+        # squeeze the singleton dimension so that F_fft becomes [C, fft_length//2 + 1].
+        F_fft = F_fft.squeeze(1)  # Shape: [C, fft_length//2 + 1]
+
+        # Add a batch dimension for broadcasting (so it becomes [1, C, fft_length//2 + 1]).
+        F_fft = F_fft.unsqueeze(0)
+
+        # Now multiply in the frequency domain.
+        # X_fft has shape [B, C, fft_length//2 + 1] and F_fft is broadcasted to [B, C, fft_length//2 + 1].
+        Y_fft = X_fft * F_fft
+
+        # Compute the inverse FFT to return to the time domain.
+        y = torch.fft.irfft(Y_fft, n=fft_length)  # Shape: [B, C, fft_length]
+
+        return y
+
+    def swt_decomposition(self, x, h0, h1, depth, kernel_size):
+        """
+        Compute the SWT decomposition using FFT-based convolution.
+        
+        According to the professor's derivation, the detail coefficients can be computed as:
+        d_n = (h_1 ↑ 2^(n-1)) * x
+        where ↑ denotes upsampling.
+        
+        Parameters:
+        x         : Input signal tensor of shape [batch, channels, length]
+        h0        : Base low-pass filter as a tensor of shape [C, C, kernel_size]
+        h1        : Base high-pass filter as a tensor of shape [C, C, kernel_size]
+        depth     : Number of decomposition levels.
+        kernel_size: Size of the base filters.
+        
+        Returns:
+        A tensor containing the detail coefficients for each level (and final approximation)
+        stacked along a new dimension. Levels are returned in reverse order.
+        """
+        coeffs = []
+        dilation = 1
+        # For each level, compute detail coefficients using FFT-based convolution.
+        for n in range(1, depth + 1):
+            factor = 2 ** (n - 1)
+            # Upsample the high-pass filter: h1 ↑ 2^(n-1)
+            h1_upsampled = self.upsample_filter_torch(h1, factor)
+            detail_coeff = self.fft_convolve_1d(x, h1_upsampled)
+            coeffs.append(detail_coeff)
+        # For the final approximation, we can compute:
+        factor = 2 ** (depth - 1)
+        h0_upsampled = self.upsample_filter_torch(h0, factor)
+        approx_coeff = self.fft_convolve_1d(x, h0_upsampled)
+        coeffs.append(approx_coeff)
+        
+        # Optionally, reverse the list so that the coarsest scale (approximation) comes first.
+        return torch.stack(coeffs[::-1], dim=-2)
+
+    def swt_reconstruction(self, coeffs, g0, g1, m, kernel_size):
+        dilation = 2 ** (m - 1)
+        approx_coeff = coeffs[:,:,0,:]
+        detail_coeffs = coeffs[:,:,1:,:]
+        
+        for i in range(m):
+            detail_coeff = detail_coeffs[:,:,i,:]
+            y = self.fft_convolve_1d(approx_coeff, g0) + self.fft_convolve_1d(detail_coeff, g1)
+            approx_coeff = y / 2
+            dilation //= 2
+            
+        return approx_coeff
+
+class GeomAttention(nn.Module):
+    def __init__(self, mask_flag=False, factor=5, scale=None, attention_dropout=0.1, 
+                 output_attention=False,
+                 alpha=1.,):
+        super(GeomAttention, self).__init__()
+        self.scale = scale
+        self.mask_flag = mask_flag
+        self.output_attention = output_attention
+        self.dropout = nn.Dropout(attention_dropout)
+        
+        self.alpha = alpha 
+
+    def forward(self, queries, keys, values, attn_mask=None):
+        B, L, H, E = queries.shape
+        _, S, _, _ = values.shape
+        scale = self.scale or 1. / sqrt(E)
+
+        dot_product = torch.einsum("blhe,bshe->bhls", queries, keys)
+
+        queries_norm2 = torch.sum(queries**2, dim=-1)
+        keys_norm2 = torch.sum(keys**2, dim=-1)
+        queries_norm2 = queries_norm2.permute(0, 2, 1).unsqueeze(-1)  # (B, H, L, 1)
+        keys_norm2 = keys_norm2.permute(0, 2, 1).unsqueeze(-2)        # (B, H, 1, S)
+        wedge_norm2 = queries_norm2 * keys_norm2 - dot_product ** 2  # (B, H, L, S)
+        wedge_norm2 = F.relu(wedge_norm2)
+        wedge_norm = torch.sqrt(wedge_norm2 + 1e-8)
+
+        scores = (1 - self.alpha) * dot_product + self.alpha * wedge_norm
+        scores = scores * scale
+
+        if self.mask_flag:
+            if attn_mask is None:
+                attn_mask = torch.tril(torch.ones(L, S)).to(scores.device)
+            scores.masked_fill_(attn_mask.unsqueeze(1).unsqueeze(2) == 0, float('-inf'))
+
+        A = self.dropout(torch.softmax(scores, dim=-1)) 
+
+        V = torch.einsum("bhls,bshd->blhd", A, values)
+
+        if self.output_attention:
+            return (V.contiguous(), scores.abs().mean())
+        else:
+            return (V.contiguous(), scores.abs().mean())
+
+class GeomAttentionLayer(nn.Module):
+    def __init__(self, attention, d_model,
+                 requires_grad=True, wv='db2', m=2, kernel_size=None,
+                 d_channel=None, geomattn_dropout=0.5,): #sym5
+        super(GeomAttentionLayer, self).__init__()
+
+        self.d_channel = d_channel
+        self.inner_attention = attention
+        
+
+        self.swt = WaveletEmbedding(d_channel=self.d_channel, swt=True, requires_grad=requires_grad, wv=wv, m=m, kernel_size=kernel_size)
+        self.query_projection = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.Dropout(geomattn_dropout)
+        )
+        self.key_projection = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.Dropout(geomattn_dropout)
+        )
+        self.value_projection = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.Dropout(geomattn_dropout)
+        )
+        self.out_projection = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            WaveletEmbedding(d_channel=self.d_channel, swt=False, requires_grad=requires_grad, wv=wv, m=m, kernel_size=kernel_size),
+        )
+        
+    def forward(self, queries, keys, values, attn_mask, tau=None, delta=None):
+        queries = self.swt(queries)
+        keys = self.swt(keys)
+        values = self.swt(values)
+
+        queries = self.query_projection(queries).permute(0,3,2,1)
+        keys = self.key_projection(keys).permute(0,3,2,1)
+        values = self.value_projection(values).permute(0,3,2,1)
+
+        out, attn = self.inner_attention(
+            queries,
+            keys,
+            values,
+        )
+
+        out = self.out_projection(out.permute(0,3,2,1))
+
+
+        return out, attn
+# ==========================================
+# Part 2: Encoder
+# ==========================================
+
+class EncoderLayer(nn.Module):
+    def __init__(self, attention, d_model, d_ff=None, dropout=0.1, activation="relu", dec_in=866):
+        super(EncoderLayer, self).__init__()
+        d_ff = d_ff or 4 * d_model
+        self.attention = attention
+        self.conv1 = nn.Conv1d(in_channels=d_model, out_channels=d_ff, kernel_size=1)
+        self.conv2 = nn.Conv1d(in_channels=d_ff, out_channels=d_model, kernel_size=1)
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.dropout = nn.Dropout(dropout)
+        self.activation = F.relu if activation == "relu" else F.gelu
+
+    def forward(self, x, attn_mask=None, tau=None, delta=None):
+        new_x, attn = self.attention(
+            x, x, x,
+            attn_mask=attn_mask,
+            tau=tau, delta=delta
+        )
+        x = x + self.dropout(new_x)
+        y = x = self.norm1(x)
+        y = self.dropout(self.activation(self.conv1(y.transpose(-1, 1))))
+        y = self.dropout(self.conv2(y).transpose(-1, 1))
+        return self.norm2(x + y), attn
+
+class Encoder(nn.Module):
+    def __init__(self, attn_layers, conv_layers=None, norm_layer=None):
+        super(Encoder, self).__init__()
+        self.attn_layers = nn.ModuleList(attn_layers)
+        self.conv_layers = nn.ModuleList(conv_layers) if conv_layers is not None else None
+        self.norm = norm_layer
+
+    def forward(self, x, attn_mask=None, tau=None, delta=None):
+        # x [B, L, D]
+        attns = []
+        if self.conv_layers is not None:
+            for i, (attn_layer, conv_layer) in enumerate(zip(self.attn_layers, self.conv_layers)):
+                delta = delta if i == 0 else None
+                x, attn = attn_layer(x, attn_mask=attn_mask, tau=tau, delta=delta)
+                x = conv_layer(x)
+                attns.append(attn)
+            x, attn = self.attn_layers[-1](x, tau=tau, delta=None)
+            attns.append(attn)
+        else:
+            for attn_layer in self.attn_layers:
+                x, attn = attn_layer(x, attn_mask=attn_mask, tau=tau, delta=delta)
+                attns.append(attn)
+
+        if self.norm is not None:
+            x = self.norm(x)
+
+        return x, attns
+
+# ==========================================
+# Part 3: 主模型
+# ==========================================
+
+class TransformerEncoderOnly(nn.Module):
+    def __init__(self, configs):
+        super(TransformerEncoderOnly, self).__init__()
+        self.use_norm = configs.use_norm
+        self.enc_embedding = DataEmbedding_inverted(configs.seq_len, configs.d_model, configs.embed, configs.freq, configs.dropout)
+        self.encoder = Encoder(
+            [EncoderLayer(
+                GeomAttentionLayer(
+                    GeomAttention(False, configs.factor, attention_dropout=configs.dropout, output_attention=configs.output_attention, alpha=configs.alpha),
+                    configs.d_model, requires_grad=configs.requires_grad, wv=configs.wv, m=configs.m, d_channel=configs.dec_in, 
+                    kernel_size=configs.kernel_size, geomattn_dropout=configs.geomattn_dropout
+                ), configs.d_model, configs.d_ff, dropout=configs.dropout, activation=configs.activation
+            ) for l in range(configs.e_layers)],
+            norm_layer=torch.nn.LayerNorm(configs.d_model)
+        )
+
+    def forward(self, x_enc, x_mark_enc=None, return_features=False):
+        # 1. 归一化处理
+        if self.use_norm:
+            means = x_enc.mean(1, keepdim=True).detach()
+            x_enc = (x_enc - means) / torch.sqrt(torch.var(x_enc, dim=1, keepdim=True) + 1e-5)
+        
+        # 2. Embedding 与 Encoder 提取特征
+        # enc_out 形状: [B, Nodes, D_model] (由于是 inverted 结构，dim=1 是节点维度)
+        enc_out = self.enc_embedding(x_enc, x_mark_enc)
+        enc_out, _ = self.encoder(enc_out)
+        
+        # 3. 双路径池化融合
+        # 对节点维度(dim=1)进行池化，提取全局特征
+        avg_feat = torch.mean(enc_out, dim=1)           # [B, D_model]
+        max_feat, _ = torch.max(enc_out, dim=1)         # [B, D_model]
+        
+        # 将两种特征拼接，此时特征维度变为 2 * d_model
+        combined_feat = torch.cat([avg_feat, max_feat], dim=1) 
+        return combined_feat
+
+class ProjectionHead(nn.Module):
+    def __init__(self, in_dim, proj_dim=128):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, in_dim),
+            nn.ReLU(),
+            nn.Linear(in_dim, proj_dim)
+        )
+
+    def forward(self, x):
+        return F.normalize(self.net(x), dim=1)
+def info_nce_loss(z1, z2, temperature=0.1):
+    B = z1.size(0)
+    z = torch.cat([z1, z2], dim=0)  # [2B, D]
+    sim = torch.matmul(z, z.T) / temperature
+    labels = torch.arange(B, device=z.device)
+    labels = torch.cat([labels + B, labels])
+    return F.cross_entropy(sim, labels)
+
+def node_augment(x, drop_prob=0.2, noise_std=0.01):
+    # x: [B, T, C]
+    if torch.rand(1) < 0.5:
+        # 节点 dropout
+        mask = (torch.rand(x.size(-1), device=x.device) > drop_prob).float()
+        x = x * mask
+    else:
+        # 节点噪声
+        x = x + noise_std * torch.randn_like(x)
+    return x
+
+class ContrastivePretrainModule(pl.LightningModule):
+    def __init__(self, configs):
+        super().__init__()
+        self.encoder = TransformerEncoderOnly(configs)
+        self.out_dim = 2 * configs.d_model
+        self.projector = ProjectionHead(self.out_dim, configs.proj_dim)
+        self.lr = configs.learning_rate
+
+    def forward(self, x, x_mark=None):
+        h = self.encoder(x, x_mark)
+        return self.projector(h)
+
+    def training_step(self, batch, batch_idx):
+        x = batch[0]
+        x_mark = batch[1] if len(batch) == 3 else None
+
+        # ====== 关键：构造两个视图 ======
+        x1 = node_augment(x)
+        x2 = node_augment(x)
+
+        z1 = self(x1, x_mark)
+        z2 = self(x2, x_mark)
+
+        loss = info_nce_loss(z1, z2)
+        self.log("contrastive_loss", loss, prog_bar=True)
+        return loss
+    def validation_step(self, batch, batch_idx):
+        x = batch[0]
+        x_mark = batch[1] if len(batch) == 3 else None
+
+        x1 = node_augment(x)
+        x2 = node_augment(x)
+
+        z1 = self(x1, x_mark)
+        z2 = self(x2, x_mark)
+
+        loss = info_nce_loss(z1, z2)
+        self.log("val_contrastive_loss", loss, prog_bar=True)
+        return loss
+
+
+    def test_step(self, batch, batch_idx):
+        x = batch[0]
+        x_mark = batch[1] if len(batch) == 3 else None
+
+        x1 = node_augment(x)
+        x2 = node_augment(x)
+
+        z1 = self(x1, x_mark)
+        z2 = self(x2, x_mark)
+
+        loss = info_nce_loss(z1, z2)
+        self.log("test_contrastive_loss", loss)
+        return loss
+
+
+    def configure_optimizers(self):
+        return torch.optim.AdamW(self.parameters(), lr=self.lr)

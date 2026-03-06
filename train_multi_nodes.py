@@ -5,8 +5,8 @@ from pytorch_lightning.loggers import TensorBoardLogger
 from pytorch_lightning.callbacks import LearningRateMonitor, ModelCheckpoint
 
 # 确保这些路径指向你修改后的 Python 文件
-from src.models.AnalogFaultTransformer import AnalogFaultTransformer 
-from src.datasets.circuit_multinode_dataset import FaultDataModule 
+from src.models.AnalogFaultTransformer_base import AnalogFaultTransformer 
+from src.datasets.circuit_multinode_dataset import FaultDataModule
 
 class TransformerConfig:
     def __init__(self, seq_len, num_classes, dec_in):
@@ -23,7 +23,7 @@ class TransformerConfig:
         self.geomattn_dropout = 0.1
         self.alpha = 0.5               
         self.kernel_size = 3
-        self.requires_grad = True     
+        self.requires_grad = False     
         self.wv = 'db2'                
         self.m = 2                     
         self.d_ff = 512                
@@ -33,7 +33,8 @@ class TransformerConfig:
 
 if __name__ == '__main__':
     # 1. 路径配置
-    BASE_DATA_PATH = r"D:\work\FaultDiagnosis\data\processed\SK_SR2000k_T0.5ms_Deg_30_Group_300_few_shot\shot_6"
+    BASE_DATA_PATH = r"D:\work\FaultDiagnosis\data\processed_DA\FO_SR2000k_T0.5ms_Deg_40_Group_300"
+    # BASE_DATA_PATH = r"D:\work\FaultDiagnosis\data\train_aug_stft\sk_few_shot_6"
     TRAIN_PATH = os.path.join(BASE_DATA_PATH, "train")
     VAL_PATH = os.path.join(BASE_DATA_PATH, "val")
     TEST_PATH = os.path.join(BASE_DATA_PATH, "test")
@@ -42,9 +43,8 @@ if __name__ == '__main__':
 
     # 2. 日志记录器
     logger = TensorBoardLogger(
-        save_dir="tb_logs", 
-        name="AnalogFault_GeomTransformer_diffusion_fewshot",
-        version="SK_fewshot6"
+        save_dir="tb_logs_SK", 
+        name="AnalogFault_SK"
     )
 
     # 3. 初始化数据模块
@@ -53,7 +53,7 @@ if __name__ == '__main__':
         val_dir=VAL_PATH,
         test_dir=TEST_PATH,
         target_nodes=TARGET_NODES,
-        batch_size=256
+        batch_size=128
     )
     dm.setup() 
 
@@ -82,7 +82,7 @@ if __name__ == '__main__':
 
     # 6. 定义训练器
     trainer = pl.Trainer(
-        max_epochs=400,
+        max_epochs=200,
         accelerator="auto", 
         devices=1,
         precision=32,

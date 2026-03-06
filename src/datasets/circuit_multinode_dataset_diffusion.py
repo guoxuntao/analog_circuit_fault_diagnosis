@@ -205,6 +205,9 @@ class FaultDataModule(pl.LightningDataModule):
         batch_size: int = 32,
         num_workers: int = 4,
         label2idx: Dict[str, int] = None,
+        fault_type: str = None,  # 新增：指定微调的故障类型，如 "C1_down"
+        global_min: List[float] = None,
+        global_max: List[float] = None,
     ):
         super().__init__()
 
@@ -214,7 +217,7 @@ class FaultDataModule(pl.LightningDataModule):
         self.target_nodes = target_nodes
         self.batch_size = batch_size
         self.num_workers = num_workers
-
+        self.fault_type = fault_type  # 保存过滤标签
         # ====================================================
         # 固定标签映射（核心设计点）
         # ====================================================
@@ -243,8 +246,8 @@ class FaultDataModule(pl.LightningDataModule):
         self.val_ds = None
         self.test_ds = None
 
-        self.data_min = None
-        self.data_max = None
+        self.data_min = np.array(global_min) if global_min else None
+        self.data_max = np.array(global_max) if global_max else None
 
         self.input_dim = len(self.target_nodes)
         self.num_classes = len(self.label2idx)
@@ -259,7 +262,15 @@ class FaultDataModule(pl.LightningDataModule):
             print(f"[Warning] Directory not found: {directory}")
             return signals, labels
 
-        files = [f for f in os.listdir(directory) if f.endswith(".csv")]
+        all_files = [f for f in os.listdir(directory) if f.endswith(".csv")]
+
+        if self.fault_type:
+            # 只保留文件名中包含指定故障字符串的文件（例如 C1_down.csv 匹配 C1_down）
+            files = [f for f in all_files if self.fault_type in f]
+            if not files:
+                print(f"[Warning] No files matching '{self.fault_type}' found in {directory}")
+        else:
+            files = all_files
 
         for file in files:
             df = pd.read_csv(os.path.join(directory, file))
@@ -291,8 +302,13 @@ class FaultDataModule(pl.LightningDataModule):
 
         # ===== 2. Compute normalization stats (train only) =====
         all_train = np.concatenate(train_signals, axis=0)  # (N*L, C)
-        self.data_min = all_train.min(axis=0)
-        self.data_max = all_train.max(axis=0)
+        if self.data_min is None or self.data_max is None:
+            print(">>> [Warning] No global stats provided. Computing from current data...")
+            all_train = np.concatenate(train_signals, axis=0)
+            self.data_min = all_train.min(axis=0)
+            self.data_max = all_train.max(axis=0)
+        else:
+            print(">>> [Info] Using FIXED global normalization stats.")
 
         # ===== 3. Label mapping =====
         def map_labels(label_list):
