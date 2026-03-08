@@ -513,12 +513,19 @@ class AnalogFaultTransformer(pl.LightningModule):
         
         plt.close(fig)
         conf_matrix_tool.reset()
-
+    
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(self.parameters(), lr=self.configs.learning_rate)
-        # 优化器内部保持 step 更新以获得最佳性能
-        scheduler = torch.optim.lr_scheduler.OneCycleLR(
-            optimizer, max_lr=self.configs.learning_rate, 
-            total_steps=self.trainer.estimated_stepping_batches, pct_start=0.3
+        # 使用基于epoch的调度器，适合大batch size场景
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=self.trainer.max_epochs, eta_min=self.configs.learning_rate * 0.01
         )
-        return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}
+        return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"}}
+    # def configure_optimizers(self):
+    #     optimizer = torch.optim.AdamW(self.parameters(), lr=self.configs.learning_rate)
+    #     # 优化器内部保持 step 更新以获得最佳性能
+    #     scheduler = torch.optim.lr_scheduler.OneCycleLR(
+    #         optimizer, max_lr=self.configs.learning_rate, 
+    #         total_steps=self.trainer.estimated_stepping_batches, pct_start=0.3
+    #     )
+    #     return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}

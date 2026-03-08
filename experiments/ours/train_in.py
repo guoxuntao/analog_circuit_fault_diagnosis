@@ -27,7 +27,7 @@ class TransformerConfig:
         self.geomattn_dropout = 0.1
         self.alpha = 0.5               
         self.kernel_size = 3
-        self.requires_grad = False     
+        self.requires_grad = True     
         self.wv = 'db2'                
         self.m = 2                     
         self.d_ff = 512                
@@ -96,7 +96,7 @@ if __name__ == '__main__':
         )
 
         trainer = pl.Trainer(
-            max_epochs=200,
+            max_epochs=1000,
             accelerator="auto",
             devices=1,
             precision=32,

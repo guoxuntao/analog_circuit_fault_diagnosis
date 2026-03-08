@@ -1,3 +1,4 @@
+from re import S
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -220,14 +221,18 @@ class GeomAttention(nn.Module):
 class GeomAttentionLayer(nn.Module):
     def __init__(self, attention, d_model,
                  requires_grad=True, wv='db2', m=2, kernel_size=None,
-                 d_channel=None, geomattn_dropout=0.5,): #sym5
+                 d_channel=None, geomattn_dropout=0.5, 
+                 use_wavelet=True):  # ✨ 新增开关
         super(GeomAttentionLayer, self).__init__()
 
         self.d_channel = d_channel
         self.inner_attention = attention
-        
+        self.use_wavelet = use_wavelet
 
-        self.swt = WaveletEmbedding(d_channel=self.d_channel, swt=True, requires_grad=requires_grad, wv=wv, m=m, kernel_size=kernel_size)
+        # 只有在启用小波时才实例化 SWT
+        if self.use_wavelet:
+            self.swt = WaveletEmbedding(d_channel=self.d_channel, swt=True, requires_grad=requires_grad, wv=wv, m=m, kernel_size=kernel_size)
+            
         self.query_projection = nn.Sequential(
             nn.Linear(d_model, d_model),
             nn.Dropout(geomattn_dropout)
@@ -240,19 +245,40 @@ class GeomAttentionLayer(nn.Module):
             nn.Linear(d_model, d_model),
             nn.Dropout(geomattn_dropout)
         )
-        self.out_projection = nn.Sequential(
-            nn.Linear(d_model, d_model),
-            WaveletEmbedding(d_channel=self.d_channel, swt=False, requires_grad=requires_grad, wv=wv, m=m, kernel_size=kernel_size),
-        )
+        
+        # 只有在启用小波时才在 out_projection 中加入小波重构
+        if self.use_wavelet:
+            self.out_projection = nn.Sequential(
+                nn.Linear(d_model, d_model),
+                WaveletEmbedding(d_channel=self.d_channel, swt=False, requires_grad=requires_grad, wv=wv, m=m, kernel_size=kernel_size),
+            )
+        else:
+            self.out_projection = nn.Sequential(
+                nn.Linear(d_model, d_model),
+                # ❌ 消融时去掉了小波重构层
+            )
         
     def forward(self, queries, keys, values, attn_mask, tau=None, delta=None):
-        queries = self.swt(queries)
-        keys = self.swt(keys)
-        values = self.swt(values)
+        if self.use_wavelet:
+            # ✅ 完整模型逻辑：通过小波域
+            queries = self.swt(queries)
+            keys = self.swt(keys)
+            values = self.swt(values)
 
-        queries = self.query_projection(queries).permute(0,3,2,1)
-        keys = self.key_projection(keys).permute(0,3,2,1)
-        values = self.value_projection(values).permute(0,3,2,1)
+            queries = self.query_projection(queries).permute(0,3,2,1)
+            keys = self.key_projection(keys).permute(0,3,2,1)
+            values = self.value_projection(values).permute(0,3,2,1)
+        else:
+            # ❌ 消融逻辑：直接在原域投影，并人为构建 H=1 的维度以适配 GeomAttention
+            # 原始维度 [B, Vars, D_model]
+            queries = self.query_projection(queries)
+            keys = self.key_projection(keys)
+            values = self.value_projection(values)
+            
+            # 维度转换: [B, Vars, D_model] -> [B, D_model, 1, Vars]
+            queries = queries.permute(0, 2, 1).unsqueeze(2) 
+            keys = keys.permute(0, 2, 1).unsqueeze(2)
+            values = values.permute(0, 2, 1).unsqueeze(2)
 
         out, attn = self.inner_attention(
             queries,
@@ -260,8 +286,12 @@ class GeomAttentionLayer(nn.Module):
             values,
         )
 
-        out = self.out_projection(out.permute(0,3,2,1))
-
+        if self.use_wavelet:
+            out = self.out_projection(out.permute(0,3,2,1))
+        else:
+            # 还原消融逻辑的维度: [B, D_model, 1, Vars] -> [B, Vars, D_model]
+            out = out.squeeze(2).permute(0, 2, 1)
+            out = self.out_projection(out)
 
         return out, attn
 # ==========================================
@@ -320,25 +350,34 @@ class Encoder(nn.Module):
 
         return x, attns
 
+
 # ==========================================
 # Part 3: 主模型
 # ==========================================
 
-class TransformerEncoderOnly(nn.Module):
+class TransformerDiagnosisModel(nn.Module):
     def __init__(self, configs):
-        super(TransformerEncoderOnly, self).__init__()
+        super(TransformerDiagnosisModel, self).__init__()
         self.use_norm = configs.use_norm
+        
+        # ✨ 读取 config 中的小波开关，如果没有设置，默认为 True 保证向后兼容
+        use_wavelet = getattr(configs, 'use_wavelet', True) 
+        
         self.enc_embedding = DataEmbedding_inverted(configs.seq_len, configs.d_model, configs.embed, configs.freq, configs.dropout)
+        
         self.encoder = Encoder(
             [EncoderLayer(
                 GeomAttentionLayer(
                     GeomAttention(False, configs.factor, attention_dropout=configs.dropout, output_attention=configs.output_attention, alpha=configs.alpha),
-                    configs.d_model, requires_grad=configs.requires_grad, wv=configs.wv, m=configs.m, d_channel=configs.dec_in, 
-                    kernel_size=configs.kernel_size, geomattn_dropout=configs.geomattn_dropout
+                    configs.d_model, 
+                    requires_grad=configs.requires_grad, wv=configs.wv, m=configs.m, d_channel=configs.dec_in, 
+                    kernel_size=configs.kernel_size, geomattn_dropout=configs.geomattn_dropout,
+                    use_wavelet=use_wavelet # ✨ 传入开关
                 ), configs.d_model, configs.d_ff, dropout=configs.dropout, activation=configs.activation
             ) for l in range(configs.e_layers)],
             norm_layer=torch.nn.LayerNorm(configs.d_model)
         )
+        self.classifier = nn.Sequential(nn.Dropout(configs.dropout), nn.Linear(configs.d_model * 2, configs.num_classes))
 
     def forward(self, x_enc, x_mark_enc=None, return_features=False):
         # 1. 归一化处理
@@ -358,93 +397,170 @@ class TransformerEncoderOnly(nn.Module):
         
         # 将两种特征拼接，此时特征维度变为 2 * d_model
         combined_feat = torch.cat([avg_feat, max_feat], dim=1) 
-        return combined_feat
+        logits = self.classifier(combined_feat)
+        if return_features:
+            return logits, combined_feat
+        return logits
 
-class ProjectionHead(nn.Module):
-    def __init__(self, in_dim, proj_dim=128):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(in_dim, in_dim),
-            nn.ReLU(),
-            nn.Linear(in_dim, proj_dim)
-        )
-
-    def forward(self, x):
-        return F.normalize(self.net(x), dim=1)
-def info_nce_loss(z1, z2, temperature=0.1):
-    B = z1.size(0)
-    z = torch.cat([z1, z2], dim=0)  # [2B, D]
-    sim = torch.matmul(z, z.T) / temperature
-    labels = torch.arange(B, device=z.device)
-    labels = torch.cat([labels + B, labels])
-    return F.cross_entropy(sim, labels)
-
-def node_augment(x, drop_prob=0.2, noise_std=0.01):
-    # x: [B, T, C]
-    if torch.rand(1) < 0.5:
-        # 节点 dropout
-        mask = (torch.rand(x.size(-1), device=x.device) > drop_prob).float()
-        x = x * mask
-    else:
-        # 节点噪声
-        x = x + noise_std * torch.randn_like(x)
-    return x
-
-class ContrastivePretrainModule(pl.LightningModule):
+# ==========================================
+# Part 4: 系统集成 (增加 Test 支持)
+# ==========================================
+class AnalogFaultTransformer(pl.LightningModule):
     def __init__(self, configs):
         super().__init__()
-        self.encoder = TransformerEncoderOnly(configs)
-        self.out_dim = 2 * configs.d_model
-        self.projector = ProjectionHead(self.out_dim, configs.proj_dim)
-        self.lr = configs.learning_rate
+        self.save_hyperparameters()
+        self.configs = configs
+        self.backbone = TransformerDiagnosisModel(configs)
+        self.criterion = nn.CrossEntropyLoss()
+        
+        # 1. 各种评价指标 (Macro)
+        metrics = torchmetrics.MetricCollection([
+            torchmetrics.Accuracy(task="multiclass", num_classes=configs.num_classes),
+            torchmetrics.Precision(task="multiclass", num_classes=configs.num_classes, average='macro'),
+            torchmetrics.Recall(task="multiclass", num_classes=configs.num_classes, average='macro'),
+            torchmetrics.F1Score(task="multiclass", num_classes=configs.num_classes, average='macro')
+        ])
+        self.train_metrics = metrics.clone(prefix='train_')
+        self.val_metrics = metrics.clone(prefix='val_')
+        self.test_metrics = metrics.clone(prefix='test_')
 
-    def forward(self, x, x_mark=None):
-        h = self.encoder(x, x_mark)
-        return self.projector(h)
+        # 2. 混淆矩阵 (保留你原始定义的变量名)
+        self.val_conf_matrix = torchmetrics.ConfusionMatrix(task="multiclass", num_classes=configs.num_classes)
+        self.test_conf_matrix = torchmetrics.ConfusionMatrix(task="multiclass", num_classes=configs.num_classes)
+
+        # 3. 用于 t-SNE 的特征存储
+        self.test_features = []
+        self.test_labels = []
+    def forward(self, x, x_mark=None, return_features=False):
+        return self.backbone(x, x_mark, return_features=return_features)
+
+    def _shared_eval_step(self, batch, batch_idx):
+        x, y = batch[0], batch[-1]
+        x_mark = batch[1] if len(batch) == 3 else None
+        logits = self(x, x_mark)
+        loss = self.criterion(logits, y)
+        preds = torch.argmax(logits, dim=1)
+        return loss, logits, preds, y
 
     def training_step(self, batch, batch_idx):
-        x = batch[0]
-        x_mark = batch[1] if len(batch) == 3 else None
-
-        # ====== 关键：构造两个视图 ======
-        x1 = node_augment(x)
-        x2 = node_augment(x)
-
-        z1 = self(x1, x_mark)
-        z2 = self(x2, x_mark)
-
-        loss = info_nce_loss(z1, z2)
-        self.log("contrastive_loss", loss, prog_bar=True)
+        loss, logits, _, y = self._shared_eval_step(batch, batch_idx)
+        # 更新指标
+        self.train_metrics.update(logits, y)
+        # 将日志横坐标设为 Epoch
+        self.log("train_loss", loss, on_step=False, on_epoch=True, prog_bar=True)
         return loss
+
+    def on_train_epoch_end(self):
+        # Epoch 结束时记录所有指标
+        self.log_dict(self.train_metrics.compute())
+        self.train_metrics.reset()
+
     def validation_step(self, batch, batch_idx):
-        x = batch[0]
-        x_mark = batch[1] if len(batch) == 3 else None
+        loss, logits, preds, y = self._shared_eval_step(batch, batch_idx)
+        self.val_metrics.update(logits, y)
+        self.val_conf_matrix.update(preds, y)
+        self.log("val_loss", loss, on_step=False, on_epoch=True, prog_bar=True)
 
-        x1 = node_augment(x)
-        x2 = node_augment(x)
-
-        z1 = self(x1, x_mark)
-        z2 = self(x2, x_mark)
-
-        loss = info_nce_loss(z1, z2)
-        self.log("val_contrastive_loss", loss, prog_bar=True)
-        return loss
-
+    def on_validation_epoch_end(self):
+        self.log_dict(self.val_metrics.compute())
+        self._plot_and_log_cm(self.val_conf_matrix, "Val")
+        self.val_metrics.reset()
 
     def test_step(self, batch, batch_idx):
-        x = batch[0]
+        x, y = batch[0], batch[-1]
         x_mark = batch[1] if len(batch) == 3 else None
+        
+        # 提取特征用于 t-SNE
+        logits, feats = self.forward(x, x_mark, return_features=True)
+        loss = self.criterion(logits, y)
+        preds = torch.argmax(logits, dim=1)
+        
+        self.test_metrics.update(logits, y)
+        self.test_conf_matrix.update(preds, y)
+        
+        # 缓存数据
+        self.test_features.append(feats.cpu())
+        self.test_labels.append(y.cpu())
+        
+        self.log("test_loss", loss, on_step=False, on_epoch=True, prog_bar=True)
 
-        x1 = node_augment(x)
-        x2 = node_augment(x)
+    def on_test_epoch_end(self):
+        self.log_dict(self.test_metrics.compute())
+        # 1. 原始逻辑绘制混淆矩阵
+        self._plot_and_log_cm(self.test_conf_matrix, "Test")
+        # 2. 绘制 t-SNE
+        self._plot_tsne()
+        
+        self.test_metrics.reset()
+        self.test_features.clear()
+        self.test_labels.clear()
 
-        z1 = self(x1, x_mark)
-        z2 = self(x2, x_mark)
+    def _plot_tsne(self):
+        print("💡 Generating t-SNE plot...")
+        features = torch.cat(self.test_features).numpy()
+        labels = torch.cat(self.test_labels).numpy()
+        
+        tsne = TSNE(n_components=2, init='pca', random_state=42)
+        projections = tsne.fit_transform(features)
+        
+        fig = plt.figure(figsize=(10, 7))
+        sns.scatterplot(
+            x=projections[:, 0], y=projections[:, 1], 
+            hue=labels, palette='tab10', legend='full', alpha=0.7
+        )
+        plt.title(f"t-SNE Visualization (Epoch {self.current_epoch})")
+        
+        if self.logger and isinstance(self.logger, TensorBoardLogger):
+            self.logger.experiment.add_figure("Test_tSNE", fig, self.current_epoch)
+        plt.close(fig)
 
-        loss = info_nce_loss(z1, z2)
-        self.log("test_contrastive_loss", loss)
-        return loss
+    def _plot_and_log_cm(self, conf_matrix_tool, stage):
+        """保持你原始的混淆矩阵绘图逻辑"""
+        cm = conf_matrix_tool.compute().cpu().numpy()
+        
+        class_names = None
+        if hasattr(self.trainer, 'datamodule') and self.trainer.datamodule is not None:
+            dm = self.trainer.datamodule
+            if hasattr(dm, 'label_encoder'):
+                class_names = dm.label_encoder.classes_
+            elif hasattr(dm, 'classes'):
+                class_names = dm.classes
+        
+        fig, ax = plt.subplots(figsize=(10, 8))
+        sns.heatmap(
+            cm, annot=True, fmt='d', cmap='Blues', ax=ax,
+            xticklabels=class_names if class_names is not None else 'auto', 
+            yticklabels=class_names if class_names is not None else 'auto'
+        )
+        
+        ax.set_title(f"{stage} Confusion Matrix (Epoch {self.current_epoch})", fontsize=14)
+        ax.set_xlabel('Predicted Labels', fontsize=12)
+        ax.set_ylabel('True Labels', fontsize=12)
 
+        if class_names is not None:
+            plt.xticks(rotation=45, ha='right')
+            plt.yticks(rotation=0)
+            
+        plt.tight_layout()
 
+        if self.logger and isinstance(self.logger, TensorBoardLogger):
+            self.logger.experiment.add_figure(f"{stage}_CM", fig, self.current_epoch)
+        
+        plt.close(fig)
+        conf_matrix_tool.reset()
+    
     def configure_optimizers(self):
-        return torch.optim.AdamW(self.parameters(), lr=self.lr)
+        optimizer = torch.optim.AdamW(self.parameters(), lr=self.configs.learning_rate)
+        # 使用基于epoch的调度器，适合大batch size场景
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=self.trainer.max_epochs, eta_min=self.configs.learning_rate * 0.01
+        )
+        return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"}}
+    # def configure_optimizers(self):
+    #     optimizer = torch.optim.AdamW(self.parameters(), lr=self.configs.learning_rate)
+    #     # 优化器内部保持 step 更新以获得最佳性能
+    #     scheduler = torch.optim.lr_scheduler.OneCycleLR(
+    #         optimizer, max_lr=self.configs.learning_rate, 
+    #         total_steps=self.trainer.estimated_stepping_batches, pct_start=0.3
+    #     )
+    #     return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}

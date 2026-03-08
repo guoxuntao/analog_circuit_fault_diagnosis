@@ -25,25 +25,6 @@ class AnalogFaultDataset(Dataset):
         x = torch.from_numpy(self.data[idx]).float()
         y = torch.tensor(self.labels[idx]).long()
 
-        # 2. 计算 Padding
-        # 扩散模型通常需要填充到 2^n，例如原长 1000 填充到 1024
-        # curr_len = x.shape[0]
-        # if self.fixed_length is not None:
-        #     target_len = self.fixed_length
-        # else:
-        #     # 自动计算：找到大于当前长度的最小 2 的幂
-        #     target_len = 2 ** (curr_len - 1).bit_length() 
-
-        # pad_size = target_len - curr_len
-
-        # if pad_size > 0:
-        #     # F.pad 的参数是从最后一个维度往前数
-        #     # 对于 (Seq_Len, Channels)，我们要对第一个维度（维度0）补齐
-        #     # 所以 pad 参数为 (0, 0, 0, pad_size) -> (末尾维不补, 首位维补 pad_size)
-        #     # 注意：在 PyTorch 中常见的顺序是 (left, right, top, bottom) 对 2D 而言
-        #     # 对于 2D Tensor (L, C)，F.pad(x, (0, 0, 0, pad_size)) 表示：
-        #     # 维度1（Channels）左右各补0；维度0（Seq_Len）底部补 pad_size。
-        #     x = F.pad(x, (0, 0, 0, pad_size), mode='constant', value=0)
 
         return x, y
 
@@ -114,14 +95,6 @@ class FaultDataModule(pl.LightningDataModule):
             print(f"  {label} -> {idx}")
         print("="*40 + "\n")
 
-        # 3. 构建 Dataset 实例
-        # self.train_ds = AnalogFaultDataset(train_signals, self.label_encoder.transform(train_labels))
-        # self.val_ds = AnalogFaultDataset(val_signals, self.label_encoder.transform(val_labels))
-        # self.test_ds = AnalogFaultDataset(test_signals, self.label_encoder.transform(test_labels))
-
-        # original_len = len(train_signals[0])
-        # target_len = 2 ** (original_len - 1).bit_length()
-        # print(f"信号原始长度: {original_len} -> Padding 目标长度: {target_len}")
 
         # 构建 Dataset 实例时传入 target_len
         self.train_ds = AnalogFaultDataset(

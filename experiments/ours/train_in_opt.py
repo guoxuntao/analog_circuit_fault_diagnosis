@@ -74,7 +74,7 @@ def objective(trial, dm, actual_seq_len, dataset_name, circuit_type, TARGET_NODE
     )
 
     trainer = pl.Trainer(
-        max_epochs=50,
+        max_epochs=100,
         accelerator="auto",
         devices=1,
         precision=32,
@@ -117,7 +117,7 @@ if __name__ == '__main__':
             val_dir=VAL_PATH,
             test_dir=TEST_PATH,
             target_nodes=TARGET_NODES,
-            batch_size=128
+            batch_size=1024
         )
         dm.setup()
 
@@ -163,7 +163,7 @@ if __name__ == '__main__':
         )
 
         trainer = pl.Trainer(
-            max_epochs=200,
+            max_epochs=400,
             accelerator="auto",
             devices=1,
             precision=32,

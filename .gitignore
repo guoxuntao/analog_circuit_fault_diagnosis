@@ -2,3 +2,9 @@ article/*
 data/*
 sim_output/*
 tb_logs_*/*
+huggingface/*
+src/models/*.pyc
+src/models/__pycache__/*.pyc
+src/models/__pycache__/*
+src/models/__pycache__/se_fcn.cpython-310.pyc
+src/models/__pycache__/AnalogFaultTransformer_incipient.cpython-310.pyc

@@ -73,10 +73,9 @@ def split_csv_to_processed_dir(input_dir, output_root, train_ratio=0.7, val_rati
 # ==========================================
 # 参数配置
 # ==========================================
-for deg in [20,30,40,50]:
-    raw_data_path = f"D:\\work\\FaultDiagnosis\\data\\row\\FO_SR2000k_T0.5ms_Deg_{deg}_Group_300" 
-    processed_data_path = f"D:\\work\\FaultDiagnosis\\data\\processed\\FO_SR2000k_T0.5ms_Deg_{deg}_Group_300" 
+raw_data_path = f"D:\\work\\FaultDiagnosis\\data\\row\\LF_SR2000k_T0.5ms_Deg_30_Group_1000_no_fault" 
+processed_data_path = f"D:\\work\\FaultDiagnosis\\data\\processed\\LF_SR2000k_T0.5ms_Deg_30_Group_1000_no_fault" 
 
 
-    # 调用函数，设置比例为 70% 训练, 15% 验证, 15% 测试
-    split_csv_to_processed_dir(raw_data_path, processed_data_path, train_ratio=0.7, val_ratio=0.15, test_ratio=0.15)
+# 调用函数，设置比例为 70% 训练, 15% 验证, 15% 测试
+split_csv_to_processed_dir(raw_data_path, processed_data_path, train_ratio=0.9, val_ratio=0.05, test_ratio=0.05)

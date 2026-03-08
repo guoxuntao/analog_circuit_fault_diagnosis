@@ -5,198 +5,286 @@ import pytorch_lightning as pl
 import torchmetrics
 import matplotlib.pyplot as plt
 import seaborn as sns
+import numpy as np
 from pytorch_lightning.loggers import TensorBoardLogger
+from sklearn.manifold import TSNE
 
-class SEBlock(nn.Module):
+# ==========================================
+# Part 1: Squeeze-and-Excitation Block (1D)
+# ==========================================
+class SEBlock1D(nn.Module):
     """
-    Squeeze-and-Excitation Block based on Figure 3 (Page 5).
+    1D Channel Attention Mechanism (Squeeze-and-Excitation).
+    Automatically assesses the importance of each feature channel.
     """
-    def __init__(self, in_channels, reduction=16):
-        super(SEBlock, self).__init__()
-        # Squeeze: Global Average Pooling (implemented via adaptive pool for 1D)
+    def __init__(self, channel, reduction=16):
+        super(SEBlock1D, self).__init__()
+        # Squeeze operation: Global Average Pooling
         self.avg_pool = nn.AdaptiveAvgPool1d(1)
-        
-        # Excitation: Two Fully Connected layers (Eq 7)
-        # Note: Using Conv1d with kernel_size=1 is equivalent to FC on channels for 1D data
+        # Excitation operation: Two fully connected layers with ReLU and Sigmoid
         self.fc = nn.Sequential(
-            nn.Linear(in_channels, in_channels // reduction, bias=False),
+            nn.Linear(channel, channel // reduction, bias=False),
             nn.ReLU(inplace=True),
-            nn.Linear(in_channels // reduction, in_channels, bias=False),
+            nn.Linear(channel // reduction, channel, bias=False),
             nn.Sigmoid()
         )
 
     def forward(self, x):
         b, c, _ = x.size()
-        # Squeeze
         y = self.avg_pool(x).view(b, c)
-        # Excitation
         y = self.fc(y).view(b, c, 1)
-        # Scale (Eq 8)
-        return x * y
+        # Scale operation
+        return x * y.expand_as(x)
 
-class ConvBlock(nn.Module):
+# ==========================================
+# Part 2: Convolution + BN + ReLU Block
+# ==========================================
+class CNLayer1D(nn.Module):
     """
-    Standard Convolution Block: Conv -> BN -> ReLU -> MaxPool
-    Based on Section III-A (Page 3) and Figure 4.
+    CN layer encompasses Conv layers, ReLU activation, and BN components.
+    Kernel size is set to 3.
     """
-    def __init__(self, in_channels, out_channels, kernel_size=3, pool_size=2):
-        super().__init__()
-        # Padding is set to maintain size before pooling usually, or valid. 
-        # Paper implies 'same' convolution concept or handling size dynamically.
-        # We use padding=1 for kernel=3 to keep dimension consistent before pooling.
-        self.conv = nn.Conv1d(in_channels, out_channels, kernel_size, padding=kernel_size//2)
+    def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, padding=1):
+        super(CNLayer1D, self).__init__()
+        self.conv = nn.Conv1d(in_channels, out_channels, kernel_size=kernel_size, stride=stride, padding=padding)
         self.bn = nn.BatchNorm1d(out_channels)
         self.relu = nn.ReLU(inplace=True)
-        self.pool = nn.MaxPool1d(kernel_size=pool_size, stride=pool_size)
 
     def forward(self, x):
-        x = self.conv(x)
-        x = self.bn(x)
-        x = self.relu(x)
-        x = self.pool(x)
-        return x
+        return self.relu(self.bn(self.conv(x)))
 
-class SE_FCN(pl.LightningModule):
-    def __init__(self, num_classes=13, learning_rate=1e-3):
-        """
-        SE-FCN Model for Analog Fault Diagnosis.
-        Args:
-            num_classes: Number of fault types (13 for Case 1, 21 for Case 2).
-        """
-        super().__init__()
-        self.save_hyperparameters()
+# ==========================================
+# Part 3: Backbone SE-FCN Model
+# ==========================================
+class repmodel(nn.Module):
+    """
+    End-to-end Analog Circuit Incipient Fault Detection Model 
+    based on SE-FCN structure.
+    """
+    def __init__(self, configs):
+        super(repmodel, self).__init__()
+        self.num_classes = configs.num_classes
         
-        # --- Encoder (Feature Extraction) ---
-        # Channels set based on Table 2 (Page 8)
+        # Encoder (Following Figure 4 and Table 2 structure)
+        self.cn1 = CNLayer1D(1, 96)
+        self.pool1 = nn.MaxPool1d(kernel_size=2, stride=2)
+        self.se1 = SEBlock1D(96)  # Inserted after MPL1
         
-        # Layer 1
-        self.block1 = ConvBlock(1, 96)
-        self.se1 = SEBlock(96) # Inserted after MPL1 (Page 9)
+        self.cn2 = CNLayer1D(96, 256)
+        self.pool2 = nn.MaxPool1d(kernel_size=2, stride=2)
+        self.se2 = SEBlock1D(256) # Inserted after MPL2
         
-        # Layer 2
-        self.block2 = ConvBlock(96, 256)
-        self.se2 = SEBlock(256) # Inserted after MPL2
+        self.cn3 = CNLayer1D(256, 384)
+        self.cn4 = CNLayer1D(384, 384)
+        self.cn5 = CNLayer1D(384, 256)
+        self.pool3 = nn.MaxPool1d(kernel_size=2, stride=2)
+        self.se3 = SEBlock1D(256) # Inserted after MPL3
         
-        # Layer 3 (Target for fusion)
-        # Table 2 shows multiple convs, simplified here to match Figure 4 block structure
-        self.block3 = ConvBlock(256, 384) 
-        self.se3 = SEBlock(384) # Inserted after MPL3
+        self.cn6 = CNLayer1D(256, 512)
+        self.cn7 = CNLayer1D(512, 512)
+        self.pool4 = nn.MaxPool1d(kernel_size=2, stride=2)
         
-        # Layer 4
-        self.block4 = ConvBlock(384, 256)
+        self.cn8 = CNLayer1D(512, 512)
+        self.pool5 = nn.MaxPool1d(kernel_size=2, stride=2)
         
-        # Layer 5
-        self.block5 = ConvBlock(256, 512)
+        # Decoder / Upsampling Layers (Transposed Convolutions)
+        # 2x Upsampling for MPL4, kernel_size=4
+        self.up4 = nn.ConvTranspose1d(512, 256, kernel_size=4, stride=2, padding=1)
+        # 4x Upsampling for MPL5, kernel_size=4 (achieved via stride=4)
+        self.up5 = nn.ConvTranspose1d(512, 256, kernel_size=4, stride=4, padding=0)
         
-        # --- Decoder (Upsampling & Fusion) ---
-        # "2x and 4x upsampling on the fourth and fifth MPLs" (Page 6)
-        
-        # Upsample Layer 4 (2x) to match Layer 3
-        self.up4 = nn.ConvTranspose1d(256, 256, kernel_size=4, stride=2, padding=1)
-        
-        # Upsample Layer 5 (4x) to match Layer 3
-        self.up5 = nn.ConvTranspose1d(512, 512, kernel_size=8, stride=4, padding=2)
-        
-        # Fusion: Concat along channel dimension
-        # Channels = 384 (Layer3) + 256 (Up4) + 512 (Up5) = 1152
-        self.fusion_conv = nn.Sequential(
-            nn.Conv1d(1152, 128, kernel_size=1), # Reduce dimensions
-            nn.BatchNorm1d(128),
-            nn.ReLU()
-        )
-        
-        # --- Classification ---
-        # "Conv layer to match the number of classes" -> APL (Page 6)
-        self.final_conv = nn.Conv1d(128, num_classes, kernel_size=1)
-        self.global_avg_pool = nn.AdaptiveAvgPool1d(1) # APL
-        
-        # Metrics
-        self.train_acc = torchmetrics.Accuracy(task="multiclass", num_classes=num_classes)
-        self.val_acc = torchmetrics.Accuracy(task="multiclass", num_classes=num_classes)
-        self.val_conf_matrix = torchmetrics.ConfusionMatrix(task="multiclass", num_classes=num_classes)
+        # Final fully convolutional classification head
+        concat_channels = 256 + 256 + 256  # p3 + up4 + up5
+        self.final_conv = nn.Conv1d(concat_channels, self.num_classes, kernel_size=3, padding=1)
+        self.avg_pool = nn.AdaptiveAvgPool1d(1)
 
-    def forward(self, x):
-        # Input shape: (Batch, Length) or (Batch, 1, Length)
-        if x.dim() == 2:
-            x = x.unsqueeze(1)
+    def forward(self, x, x_mark=None, return_features=False):
+        # x shape: (Batch, Sequence_Length, Channels) -> transpose to (Batch, Channels, Sequence_Length)
+        if x.dim() == 3 and x.size(2) == 1:
+            x = x.transpose(1, 2)
+
+        # Feature Extraction
+        x = self.se1(self.pool1(self.cn1(x)))
+        x = self.se2(self.pool2(self.cn2(x)))
+        
+        x = self.cn5(self.cn4(self.cn3(x)))
+        p3 = self.se3(self.pool3(x))
+        
+        x = self.pool4(self.cn7(self.cn6(p3)))
+        p4 = x
+        
+        p5 = self.pool5(self.cn8(p4))
+        
+        # FCN Upsampling
+        up4 = self.up4(p4)
+        up5 = self.up5(p5)
+        
+        # Align lengths dynamically to handle arbitrary input dimensions
+        target_len = p3.size(-1)
+        if up4.size(-1) != target_len:
+            up4 = F.interpolate(up4, size=target_len, mode='linear', align_corners=False)
+        if up5.size(-1) != target_len:
+            up5 = F.interpolate(up5, size=target_len, mode='linear', align_corners=False)
             
-        # Encoder Path
-        x1 = self.se1(self.block1(x))
-        x2 = self.se2(self.block2(x1))
-        x3 = self.se3(self.block3(x2)) # Feature Map A (High Res)
-        x4 = self.block4(x3)           # Feature Map B
-        x5 = self.block5(x4)           # Feature Map C
+        # Concat feature maps from different receptive fields
+        concat = torch.cat([p3, up4, up5], dim=1)
         
-        # Upsampling Path
-        # Note: Transposed Conv might output slightly different sizes depending on padding
-        # We interpolate to strictly match x3's size for concatenation
+        # Reduce to num_classes
+        logits_map = self.final_conv(concat)
         
-        up_x4 = self.up4(x4)
-        up_x5 = self.up5(x5)
+        # Global Average Pooling Layer (APL)
+        out = self.avg_pool(logits_map).squeeze(-1)
         
-        # Ensure sizes match x3 for concatenation (handle odd input lengths)
-        target_size = x3.size(2)
-        if up_x4.size(2) != target_size:
-            up_x4 = F.interpolate(up_x4, size=target_size, mode='linear', align_corners=False)
-        if up_x5.size(2) != target_size:
-            up_x5 = F.interpolate(up_x5, size=target_size, mode='linear', align_corners=False)
+        if return_features:
+            # Return flattened representations of the concatenated maps for t-SNE
+            feats = self.avg_pool(concat).squeeze(-1)
+            return out, feats
             
-        # Concatenation (Page 6, Figure 4 "Concat")
-        concat = torch.cat([x3, up_x4, up_x5], dim=1)
-        
-        # Fusion and Classification
-        fused = self.fusion_conv(concat)
-        
-        # Pixel-wise prediction (reduced to class channels)
-        out = self.final_conv(fused)
-        
-        # Global Average Pooling (APL) as per Page 6
-        # "APL layer takes the average probability prediction for each point"
-        out = self.global_avg_pool(out) 
-        out = out.view(out.size(0), -1) # Flatten: (B, Num_Classes)
-        
         return out
 
-    def training_step(self, batch, batch_idx):
-        x, y = batch
-        logits = self(x)
-        loss = F.cross_entropy(logits, y)
+# ==========================================
+# Part 4: System Integration (LightningModule)
+# ==========================================
+class AnalogFaultTransformer(pl.LightningModule):
+    def __init__(self, configs):
+        super().__init__()
+        self.save_hyperparameters()
+        self.configs = configs
+        self.backbone = repmodel(configs)
+        self.criterion = nn.CrossEntropyLoss()
         
-        self.train_acc(logits, y)
+        # Metrics setup
+        metrics = torchmetrics.MetricCollection([
+            torchmetrics.Accuracy(task="multiclass", num_classes=configs.num_classes),
+            torchmetrics.Precision(task="multiclass", num_classes=configs.num_classes, average='macro'),
+            torchmetrics.Recall(task="multiclass", num_classes=configs.num_classes, average='macro'),
+            torchmetrics.F1Score(task="multiclass", num_classes=configs.num_classes, average='macro')
+        ])
+        self.train_metrics = metrics.clone(prefix='train_')
+        self.val_metrics = metrics.clone(prefix='val_')
+        self.test_metrics = metrics.clone(prefix='test_')
+
+        self.val_conf_matrix = torchmetrics.ConfusionMatrix(task="multiclass", num_classes=configs.num_classes)
+        self.test_conf_matrix = torchmetrics.ConfusionMatrix(task="multiclass", num_classes=configs.num_classes)
+
+        # Storage for t-SNE visualization
+        self.test_features = []
+        self.test_labels = []
+
+    def forward(self, x, x_mark=None, return_features=False):
+        return self.backbone(x, x_mark, return_features=return_features)
+
+    def _shared_eval_step(self, batch, batch_idx):
+        x, y = batch[0], batch[-1]
+        x_mark = batch[1] if len(batch) == 3 else None
+        logits = self(x, x_mark)
+        loss = self.criterion(logits, y)
+        preds = torch.argmax(logits, dim=1)
+        return loss, logits, preds, y
+
+    def training_step(self, batch, batch_idx):
+        loss, logits, _, y = self._shared_eval_step(batch, batch_idx)
+        self.train_metrics.update(logits, y)
         self.log("train_loss", loss, on_step=False, on_epoch=True, prog_bar=True)
-        self.log("train_acc", self.train_acc, on_step=False, on_epoch=True, prog_bar=True)
         return loss
 
+    def on_train_epoch_end(self):
+        self.log_dict(self.train_metrics.compute())
+        self.train_metrics.reset()
+
     def validation_step(self, batch, batch_idx):
-        x, y = batch
-        logits = self(x)
-        loss = F.cross_entropy(logits, y)
-        preds = torch.argmax(logits, dim=1)
-        
-        self.val_acc(logits, y)
+        loss, logits, preds, y = self._shared_eval_step(batch, batch_idx)
+        self.val_metrics.update(logits, y)
         self.val_conf_matrix.update(preds, y)
-        
-        self.log("val_loss", loss, prog_bar=True)
-        self.log("val_acc", self.val_acc, prog_bar=True)
+        self.log("val_loss", loss, on_step=False, on_epoch=True, prog_bar=True)
 
     def on_validation_epoch_end(self):
-        cm = self.val_conf_matrix.compute().cpu().numpy()
-        fig, ax = plt.subplots(figsize=(10, 8))
-        sns.heatmap(cm, annot=True, fmt='d', cmap='Blues', ax=ax)
-        ax.set_title(f'Confusion Matrix Epoch {self.current_epoch}')
-        ax.set_xlabel('Predicted')
-        ax.set_ylabel('True')
+        self.log_dict(self.val_metrics.compute())
+        self._plot_and_log_cm(self.val_conf_matrix, "Val")
+        self.val_metrics.reset()
+
+    def test_step(self, batch, batch_idx):
+        x, y = batch[0], batch[-1]
+        x_mark = batch[1] if len(batch) == 3 else None
+        
+        logits, feats = self.forward(x, x_mark, return_features=True)
+        loss = self.criterion(logits, y)
+        preds = torch.argmax(logits, dim=1)
+        
+        self.test_metrics.update(logits, y)
+        self.test_conf_matrix.update(preds, y)
+        
+        self.test_features.append(feats.cpu())
+        self.test_labels.append(y.cpu())
+        
+        self.log("test_loss", loss, on_step=False, on_epoch=True, prog_bar=True)
+
+    def on_test_epoch_end(self):
+        self.log_dict(self.test_metrics.compute())
+        self._plot_and_log_cm(self.test_conf_matrix, "Test")
+        self._plot_tsne()
+        
+        self.test_metrics.reset()
+        self.test_features.clear()
+        self.test_labels.clear()
+
+    def _plot_tsne(self):
+        print("💡 Generating t-SNE plot...")
+        features = torch.cat(self.test_features).numpy()
+        labels = torch.cat(self.test_labels).numpy()
+        
+        tsne = TSNE(n_components=2, init='pca', random_state=42)
+        projections = tsne.fit_transform(features)
+        
+        fig = plt.figure(figsize=(10, 7))
+        sns.scatterplot(
+            x=projections[:, 0], y=projections[:, 1], 
+            hue=labels, palette='tab10', legend='full', alpha=0.7
+        )
+        plt.title(f"t-SNE Visualization (Epoch {self.current_epoch})")
         
         if self.logger and isinstance(self.logger, TensorBoardLogger):
-            self.logger.experiment.add_figure("Confusion Matrix", fig, self.current_epoch)
+            self.logger.experiment.add_figure("Test_tSNE", fig, self.current_epoch)
+        plt.close(fig)
+
+    def _plot_and_log_cm(self, conf_matrix_tool, stage):
+        cm = conf_matrix_tool.compute().cpu().numpy()
+        
+        class_names = None
+        if hasattr(self.trainer, 'datamodule') and self.trainer.datamodule is not None:
+            dm = self.trainer.datamodule
+            if hasattr(dm, 'label_encoder'):
+                class_names = dm.label_encoder.classes_
+            elif hasattr(dm, 'classes'):
+                class_names = dm.classes
+        
+        fig, ax = plt.subplots(figsize=(10, 8))
+        sns.heatmap(
+            cm, annot=True, fmt='d', cmap='Blues', ax=ax,
+            xticklabels=class_names if class_names is not None else 'auto', 
+            yticklabels=class_names if class_names is not None else 'auto'
+        )
+        
+        ax.set_title(f"{stage} Confusion Matrix (Epoch {self.current_epoch})", fontsize=14)
+        ax.set_xlabel('Predicted Labels', fontsize=12)
+        ax.set_ylabel('True Labels', fontsize=12)
+
+        if class_names is not None:
+            plt.xticks(rotation=45, ha='right')
+            plt.yticks(rotation=0)
+            
+        plt.tight_layout()
+
+        if self.logger and isinstance(self.logger, TensorBoardLogger):
+            self.logger.experiment.add_figure(f"{stage}_CM", fig, self.current_epoch)
         
         plt.close(fig)
-        self.val_conf_matrix.reset()
-
+        conf_matrix_tool.reset()
+    
     def configure_optimizers(self):
-        optimizer = torch.optim.AdamW(self.parameters(), lr=self.hparams.learning_rate)
-        scheduler = torch.optim.lr_scheduler.OneCycleLR(
-            optimizer, max_lr=self.hparams.learning_rate, 
-            total_steps=self.trainer.estimated_stepping_batches, pct_start=0.3
+        # Using Adam optimizer as described in the paper
+        optimizer = torch.optim.Adam(self.parameters(), lr=self.configs.learning_rate)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=self.trainer.max_epochs, eta_min=self.configs.learning_rate * 0.01
         )
-        return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "step"}}
+        return {"optimizer": optimizer, "lr_scheduler": {"scheduler": scheduler, "interval": "epoch"}}
